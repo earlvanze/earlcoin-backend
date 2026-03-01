@@ -38,99 +38,100 @@ def approval() -> Expr:
 
     def asset_balance_ge(min_amount: Expr) -> Expr:
         bal = AssetHolding.balance(Txn.sender(), App.globalGet(EARL_ASA))
-        return Seq(bal, bal.hasValue(), bal.value() >= min_amount)
+        return Seq(bal, And(bal.hasValue(), bal.value() >= min_amount))
 
     # propose(file_hash: bytes32, start_ts: u64, end_ts: u64, option_count: u64)
+    pid = App.globalGet(NEXT_ID)
+    meta = Concat(
+        Txn.sender(),
+        Itob(Btoi(Txn.application_args[2])),
+        Itob(Btoi(Txn.application_args[3])),
+        Itob(Btoi(Txn.application_args[4])),
+        Itob(Int(0)),  # status 0 = active
+        Txn.application_args[1],
+        BytesZero(Int(32)),
+    )
+
     on_propose = Seq(
         Assert(Txn.application_args.length() == Int(5)),
         Assert(asset_balance_ge(App.globalGet(MIN_PROP))),
-        (file_hash := Txn.application_args[1]),
-        (start_ts := Btoi(Txn.application_args[2])),
-        (end_ts := Btoi(Txn.application_args[3])),
-        (option_count := Btoi(Txn.application_args[4])),
-        Assert(Len(file_hash) == Int(32)),
-        Assert(start_ts < end_ts),
-        Assert(option_count >= Int(2)),
-        Assert(option_count <= Int(10)),
-        (pid := App.globalGet(NEXT_ID)),
-        (meta := Concat(
-            Txn.sender(),
-            Itob(start_ts),
-            Itob(end_ts),
-            Itob(option_count),
-            Itob(Int(0)),  # status 0 = active
-            file_hash,
-            BytesZero(Int(32)),
-        )),
+        Assert(Len(Txn.application_args[1]) == Int(32)),
+        Assert(Btoi(Txn.application_args[2]) < Btoi(Txn.application_args[3])),
+        Assert(Btoi(Txn.application_args[4]) >= Int(2)),
+        Assert(Btoi(Txn.application_args[4]) <= Int(10)),
         Assert(Len(meta) == META_SIZE),
-        App.box_create(_proposal_key(pid), META_SIZE),
+        Assert(App.box_create(_proposal_key(pid), META_SIZE)),
         App.box_put(_proposal_key(pid), meta),
-        App.box_create(_results_key(pid), RESULTS_SIZE),
+        Assert(App.box_create(_results_key(pid), RESULTS_SIZE)),
         App.box_put(_results_key(pid), BytesZero(RESULTS_SIZE)),
         App.globalPut(NEXT_ID, pid + Int(1)),
         Approve(),
     )
 
     # vote(proposal_id: u64, choice: u64)
+    vote_pid = Btoi(Txn.application_args[1])
+    vote_choice = Btoi(Txn.application_args[2])
+    vote_meta = App.box_get(_proposal_key(vote_pid))
+    vote_meta_bytes = vote_meta.value()
+    vote_start = Btoi(Extract(vote_meta_bytes, Int(32), Int(8)))
+    vote_end = Btoi(Extract(vote_meta_bytes, Int(40), Int(8)))
+    vote_option_count = Btoi(Extract(vote_meta_bytes, Int(48), Int(8)))
+    vote_status = Btoi(Extract(vote_meta_bytes, Int(56), Int(8)))
+    vote_box = App.box_get(_vote_key(vote_pid))
+
     on_vote = Seq(
         Assert(Txn.application_args.length() == Int(3)),
-        (pid := Btoi(Txn.application_args[1])),
-        (choice := Btoi(Txn.application_args[2])),
-        (meta := App.box_get(_proposal_key(pid))),
-        Assert(meta.hasValue()),
-        (meta_bytes := meta.value()),
-        (start_ts := Btoi(Extract(meta_bytes, Int(32), Int(8)))),
-        (end_ts := Btoi(Extract(meta_bytes, Int(40), Int(8)))),
-        (option_count := Btoi(Extract(meta_bytes, Int(48), Int(8)))),
-        (status := Btoi(Extract(meta_bytes, Int(56), Int(8)))),
-        Assert(status == Int(0)),
-        Assert(choice < option_count),
-        Assert(Global.latest_timestamp() >= start_ts),
-        Assert(Global.latest_timestamp() <= end_ts),
+        vote_meta,
+        Assert(vote_meta.hasValue()),
+        Assert(vote_status == Int(0)),
+        Assert(vote_choice < vote_option_count),
+        Assert(Global.latest_timestamp() >= vote_start),
+        Assert(Global.latest_timestamp() <= vote_end),
         # must hold >= 1 EARL at vote time
         Assert(asset_balance_ge(Int(1))),
-        (vote_box := App.box_get(_vote_key(pid))),
+        vote_box,
         Assert(vote_box.hasValue() == Int(0)),
-        App.box_put(_vote_key(pid), Itob(choice)),
+        App.box_put(_vote_key(vote_pid), Itob(vote_choice)),
         Approve(),
     )
 
     # finalize(proposal_id: u64, results_blob: bytes(80), snapshot_hash: bytes32, total_votes: u64)
+    fin_pid = Btoi(Txn.application_args[1])
+    fin_results = Txn.application_args[2]
+    fin_snapshot = Txn.application_args[3]
+    fin_total_votes = Btoi(Txn.application_args[4])
+    fin_meta = App.box_get(_proposal_key(fin_pid))
+    fin_meta_bytes = fin_meta.value()
+    fin_start = Btoi(Extract(fin_meta_bytes, Int(32), Int(8)))
+    fin_end = Btoi(Extract(fin_meta_bytes, Int(40), Int(8)))
+    fin_option_count = Btoi(Extract(fin_meta_bytes, Int(48), Int(8)))
+    fin_status = Btoi(Extract(fin_meta_bytes, Int(56), Int(8)))
+    fin_file_hash = Extract(fin_meta_bytes, Int(64), Int(32))
+    fin_total_supply = AssetParam.total(App.globalGet(EARL_ASA))
+    fin_required = (fin_total_supply.value() * App.globalGet(QUORUM_BPS)) / Int(10000)
+    fin_new_meta = Concat(
+        Extract(fin_meta_bytes, Int(0), Int(32)),
+        Itob(fin_start),
+        Itob(fin_end),
+        Itob(fin_option_count),
+        Itob(Int(1)),
+        fin_file_hash,
+        fin_snapshot,
+    )
+
     on_finalize = Seq(
         Assert(Txn.application_args.length() == Int(5)),
-        (pid := Btoi(Txn.application_args[1])),
-        (results_blob := Txn.application_args[2]),
-        (snapshot_hash := Txn.application_args[3]),
-        (total_votes := Btoi(Txn.application_args[4])),
-        Assert(Len(results_blob) == RESULTS_SIZE),
-        Assert(Len(snapshot_hash) == Int(32)),
-        (meta := App.box_get(_proposal_key(pid))),
-        Assert(meta.hasValue()),
-        (meta_bytes := meta.value()),
-        (start_ts := Btoi(Extract(meta_bytes, Int(32), Int(8)))),
-        (end_ts := Btoi(Extract(meta_bytes, Int(40), Int(8)))),
-        (option_count := Btoi(Extract(meta_bytes, Int(48), Int(8)))),
-        (status := Btoi(Extract(meta_bytes, Int(56), Int(8)))),
-        (file_hash := Extract(meta_bytes, Int(64), Int(32))),
-        Assert(status == Int(0)),
-        Assert(Global.latest_timestamp() > end_ts),
-        # quorum check: total_votes >= total_supply * quorum_bps / 10000
-        (total_supply := AssetParam.total(App.globalGet(EARL_ASA))),
-        Assert(total_supply.hasValue()),
-        (required := (total_supply.value() * App.globalGet(QUORUM_BPS)) / Int(10000)),
-        Assert(total_votes >= required),
-        # update results + metadata
-        App.box_put(_results_key(pid), results_blob),
-        (new_meta := Concat(
-            Extract(meta_bytes, Int(0), Int(32)),
-            Itob(start_ts),
-            Itob(end_ts),
-            Itob(option_count),
-            Itob(Int(1)),
-            file_hash,
-            snapshot_hash,
-        )),
-        App.box_put(_proposal_key(pid), new_meta),
+        Assert(Len(fin_results) == RESULTS_SIZE),
+        Assert(Len(fin_snapshot) == Int(32)),
+        fin_meta,
+        Assert(fin_meta.hasValue()),
+        Assert(fin_status == Int(0)),
+        Assert(Global.latest_timestamp() > fin_end),
+        fin_total_supply,
+        Assert(fin_total_supply.hasValue()),
+        Assert(fin_total_votes >= fin_required),
+        App.box_put(_results_key(fin_pid), fin_results),
+        App.box_put(_proposal_key(fin_pid), fin_new_meta),
         Approve(),
     )
 
